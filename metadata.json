@@ -1,0 +1,6 @@
+{
+  "name": "Öjebn Warzone",
+  "description": "Tactical top-down Arctic warzone shooter set across snow-covered Öjebyn landmarks, Kyrkstaden timber cottages, and the frozen Piteälven.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
