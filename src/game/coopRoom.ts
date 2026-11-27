@@ -1,10 +1,14 @@
 import {
+  AdminCommand,
+  AdminConfigState,
   CrateNetState,
   DifficultyMode,
   EnemyArchetype,
   EnemyNetState,
   ExtractionNetState,
   GamePhaseState,
+  KillfeedCause,
+  KillfeedEventPayload,
   MortarNetState,
   PickupNetState,
   RoomEventMessage,
@@ -29,6 +33,7 @@ import {
   getDifficultyParams,
   rayIntersectsVerticalCylinder,
 } from './rules';
+import { getExtractionCoinBonus, getKillCoinReward } from './wallet';
 
 interface ServerEnemy extends EnemyNetState {
   vx: number;
@@ -46,6 +51,8 @@ interface ServerEnemy extends EnemyNetState {
 interface ServerPlayer extends SquadPlayerNetState {
   damageUpgradeLevel: number;
   wingmanFireCooldown: number;
+  godMode: boolean;
+  coinsEarned: number;
 }
 
 const WINGMAN_ID = 'bot-kalle';
@@ -58,6 +65,14 @@ export class CoopRoom {
   private difficulty: DifficultyMode = 'standard';
   private includeWingman = true;
   private hostId = '';
+  private adminIds = new Set<string>();
+  private adminConfig: AdminConfigState = {
+    stormFrozen: false,
+    lowGravity: false,
+    infiniteAmmo: false,
+    enemySpeedScale: 1,
+    enemyDamageScale: 1,
+  };
 
   private players = new Map<string, ServerPlayer>();
   private enemies: ServerEnemy[] = [];
@@ -109,13 +124,47 @@ export class CoopRoom {
     return c;
   }
 
+  public isAdmin(playerId: string): boolean {
+    return this.adminIds.has(playerId);
+  }
+
+  public getHostId(): string {
+    return this.hostId;
+  }
+
+  private formatEnemyLabel(archetype: EnemyArchetype): string {
+    switch (archetype) {
+      case 'scout':
+        return 'Varg Scout';
+      case 'breacher':
+        return 'Breacher';
+      case 'marksman':
+        return 'Sniper';
+      case 'boss':
+        return 'Kommandant Varg';
+    }
+  }
+
+  private emitKillfeed(payload: Omit<KillfeedEventPayload, 'id'>): void {
+    this.pendingEvents.push({
+      type: 'killfeed',
+      killfeed: {
+        id: `kf-${this.nextId++}`,
+        ...payload,
+      },
+    });
+  }
+
   public addPlayer(id: string, name: string): SquadPlayerNetState {
     const existing = this.players.get(id);
     if (existing) return existing;
 
     const idx = this.getHumanCount() % PLAYER_SPAWN_POSITIONS.length;
     const [sx, sy, sz] = PLAYER_SPAWN_POSITIONS[idx];
-    if (!this.hostId) this.hostId = id;
+    if (!this.hostId) {
+      this.hostId = id;
+      this.adminIds.add(id);
+    }
 
     const p: ServerPlayer = {
       id,
@@ -139,6 +188,8 @@ export class CoopRoom {
       alive: true,
       damageUpgradeLevel: 0,
       wingmanFireCooldown: 0,
+      godMode: false,
+      coinsEarned: 0,
     };
     this.players.set(id, p);
     return p;
@@ -146,9 +197,13 @@ export class CoopRoom {
 
   public removePlayer(id: string): void {
     this.players.delete(id);
+    this.adminIds.delete(id);
     if (this.hostId === id) {
       const nextHuman = Array.from(this.players.values()).find((p) => !p.isBot);
       this.hostId = nextHuman ? nextHuman.id : '';
+      if (nextHuman) {
+        this.adminIds.add(nextHuman.id);
+      }
     }
   }
 
@@ -191,6 +246,7 @@ export class CoopRoom {
       p.score = 0;
       p.alive = true;
       p.damageUpgradeLevel = 0;
+      p.coinsEarned = 0;
       idx++;
     }
 
@@ -219,6 +275,8 @@ export class CoopRoom {
         alive: true,
         damageUpgradeLevel: 0,
         wingmanFireCooldown: 0.8,
+        godMode: false,
+        coinsEarned: 0,
       });
     }
 
@@ -364,6 +422,7 @@ export class CoopRoom {
           killedEnemyIds.push(hitEnemy.id);
           p.kills += 1;
           p.score += hitEnemy.scoreValue;
+          p.coinsEarned += getKillCoinReward(hitEnemy.archetype, this.difficulty);
           this.totalKills += 1;
 
           this.pendingEvents.push({
@@ -374,6 +433,15 @@ export class CoopRoom {
             toX: endX,
             toY: endY,
             toZ: endZ,
+          });
+
+          this.emitKillfeed({
+            killerName: p.name,
+            killerKind: p.isBot ? 'bot' : 'player',
+            killerId: p.id,
+            victimName: this.formatEnemyLabel(hitEnemy.archetype),
+            victimKind: hitEnemy.archetype === 'boss' ? 'boss' : 'enemy',
+            cause: weaponId,
           });
 
           if (hitEnemy.archetype === 'boss') {
@@ -483,6 +551,206 @@ export class CoopRoom {
     return false;
   }
 
+  public handleAdminCommand(
+    actorId: string,
+    cmd: AdminCommand
+  ): { ok: boolean; kickTargetId?: string; events: RoomEventMessage[] } {
+    if (!this.isAdmin(actorId)) {
+      return { ok: false, events: [] };
+    }
+
+    const actor = this.players.get(actorId);
+    const immediateEvents: RoomEventMessage[] = [];
+
+    switch (cmd.action) {
+      case 'toggle_god_mode': {
+        const target = this.players.get(cmd.targetPlayerId || actorId);
+        if (target) {
+          target.godMode = !target.godMode;
+          if (target.godMode) {
+            target.downed = false;
+            target.alive = true;
+            target.hp = target.maxHp;
+            target.armor = target.maxArmor;
+          }
+          immediateEvents.push({
+            type: 'callout',
+            text: `ADMIN: ${target.name} GOD MODE ${target.godMode ? 'ENABLED' : 'DISABLED'}`,
+          });
+        }
+        break;
+      }
+      case 'toggle_infinite_ammo': {
+        this.adminConfig.infiniteAmmo = !this.adminConfig.infiniteAmmo;
+        immediateEvents.push({
+          type: 'callout',
+          text: `ADMIN: INFINITE AMMO ${this.adminConfig.infiniteAmmo ? 'ON' : 'OFF'}`,
+        });
+        break;
+      }
+      case 'toggle_low_gravity': {
+        this.adminConfig.lowGravity = !this.adminConfig.lowGravity;
+        immediateEvents.push({
+          type: 'callout',
+          text: `ADMIN: ARCTIC LOW GRAVITY ${this.adminConfig.lowGravity ? 'ON' : 'OFF'}`,
+        });
+        break;
+      }
+      case 'toggle_storm_freeze': {
+        this.adminConfig.stormFrozen = !this.adminConfig.stormFrozen;
+        immediateEvents.push({
+          type: 'callout',
+          text: `ADMIN: STORM ${this.adminConfig.stormFrozen ? 'FROZEN' : 'ACTIVE'}`,
+        });
+        break;
+      }
+      case 'adjust_storm': {
+        this.storm.currentRadius = Math.max(12, Math.min(95, this.storm.currentRadius + cmd.deltaRadius));
+        break;
+      }
+      case 'set_enemy_tuning': {
+        if (typeof cmd.speedScale === 'number') {
+          this.adminConfig.enemySpeedScale = Math.max(0.25, Math.min(2.5, cmd.speedScale));
+        }
+        if (typeof cmd.damageScale === 'number') {
+          this.adminConfig.enemyDamageScale = Math.max(0, Math.min(3.0, cmd.damageScale));
+        }
+        break;
+      }
+      case 'heal_revive_all': {
+        for (const p of this.players.values()) {
+          p.alive = true;
+          p.downed = false;
+          p.downedTimer = 0;
+          p.reviveProgress = 0;
+          p.hp = p.maxHp;
+          p.armor = p.maxArmor;
+        }
+        immediateEvents.push({ type: 'revive', actorId, text: 'ADMIN: FULL SQUAD HEALED & REVIVED' });
+        break;
+      }
+      case 'max_upgrade_squad': {
+        for (const p of this.players.values()) {
+          p.damageUpgradeLevel = 3;
+          p.armor = p.maxArmor;
+          p.hp = p.maxHp;
+        }
+        immediateEvents.push({ type: 'pickup', actorId, text: 'ADMIN: MAX SQUAD CORE +3' });
+        break;
+      }
+      case 'spawn_enemy': {
+        if (this.phase === 'playing') {
+          const ax = actor ? actor.x : 0;
+          const az = actor ? actor.z : 0;
+          const yaw = actor ? actor.yaw : 0;
+          let spawned = false;
+          for (const dist of [16, 12, 22]) {
+            const sx = ax - Math.sin(yaw) * dist;
+            const sz = az - Math.cos(yaw) * dist;
+            if (isSpawnClear3D(sx, sz, 0.85, this.layout.obstacles)) {
+              this.spawnEnemy(cmd.archetype, sx, sz);
+              spawned = true;
+              break;
+            }
+          }
+          if (!spawned) {
+            this.spawnEnemy(cmd.archetype, 0, -14);
+          }
+          if (cmd.archetype === 'boss') this.bossSpawned = true;
+          immediateEvents.push({ type: 'callout', text: `ADMIN: SPAWNED ${cmd.archetype.toUpperCase()}` });
+        }
+        break;
+      }
+      case 'spawn_crate': {
+        if (this.phase === 'playing' && actor) {
+          const cx = Math.max(-60, Math.min(60, actor.x - Math.sin(actor.yaw) * 3.5));
+          const cz = Math.max(-48, Math.min(48, actor.z - Math.cos(actor.yaw) * 3.5));
+          this.crates.push({
+            id: this.nextId++,
+            x: cx,
+            y: groundHeightAt(cx, cz),
+            z: cz,
+            opened: false,
+          });
+          immediateEvents.push({ type: 'callout', text: 'ADMIN: SUPPLY CRATE AIRDROPPED' });
+        }
+        break;
+      }
+      case 'clear_enemies': {
+        const clearedCount = this.enemies.filter((e) => e.aiState !== 'ko').length;
+        this.enemies = [];
+        this.mortars = [];
+        if (clearedCount > 0) {
+          this.emitKillfeed({
+            killerName: actor?.name || 'Command',
+            killerKind: 'player',
+            killerId: actorId,
+            victimName: `${clearedCount} ${clearedCount === 1 ? 'Hostile' : 'Hostiles'}`,
+            victimKind: 'enemy',
+            cause: 'admin',
+          });
+        }
+        immediateEvents.push({ type: 'callout', text: 'ADMIN: SECTOR HOSTILES CLEARED' });
+        break;
+      }
+      case 'trigger_evac': {
+        if (this.phase === 'playing') {
+          this.bossSpawned = true;
+          this.bossDefeated = true;
+          this.extraction.active = true;
+          this.extraction.x = this.storm.centerX;
+          this.extraction.z = this.storm.centerZ;
+          this.extraction.progress = 0;
+          immediateEvents.push({ type: 'callout', text: 'ADMIN: EVAC PAD ACTIVATED AT ÖJEBYYN TORG' });
+        }
+        break;
+      }
+      case 'teleport_to_me': {
+        const target = this.players.get(cmd.targetPlayerId);
+        if (actor && target && target.id !== actor.id) {
+          const tx = Math.max(-63, Math.min(63, actor.x + 2));
+          const tz = Math.max(-51, Math.min(51, actor.z));
+          const ty = groundHeightAt(tx, tz);
+          target.x = tx;
+          target.y = ty;
+          target.z = tz;
+          immediateEvents.push({
+            type: 'teleport',
+            actorId: target.id,
+            toX: tx,
+            toY: ty,
+            toZ: tz,
+            text: `ADMIN TELEPORTED ${target.name}`,
+          });
+        }
+        break;
+      }
+      case 'toggle_admin': {
+        if (actorId === this.hostId && cmd.targetPlayerId !== this.hostId) {
+          const target = this.players.get(cmd.targetPlayerId);
+          if (target && !target.isBot) {
+            if (this.adminIds.has(target.id)) this.adminIds.delete(target.id);
+            else this.adminIds.add(target.id);
+          }
+        }
+        break;
+      }
+      case 'kick_player': {
+        const target = this.players.get(cmd.targetPlayerId);
+        if (target && !target.isBot && target.id !== actorId && target.id !== this.hostId) {
+          this.removePlayer(target.id);
+          immediateEvents.push({ type: 'callout', text: `ADMIN REMOVED ${target.name}` });
+          this.pendingEvents.push(...immediateEvents);
+          return { ok: true, kickTargetId: target.id, events: immediateEvents };
+        }
+        break;
+      }
+    }
+
+    this.pendingEvents.push(...immediateEvents);
+    return { ok: true, events: immediateEvents };
+  }
+
   public tick(dt: number): RoomEventMessage[] {
     if (this.phase !== 'playing') return [];
     const clampedDt = Math.min(dt, 0.05);
@@ -505,27 +773,29 @@ export class CoopRoom {
   private updateStorm(dt: number): void {
     const spec = ZONE_PHASES[Math.min(this.storm.phase - 1, ZONE_PHASES.length - 1)];
     this.storm.dps = spec.dps;
-    this.storm.phaseTimer -= dt;
+    if (!this.adminConfig.stormFrozen) {
+      this.storm.phaseTimer -= dt;
 
-    if (!this.storm.shrinking) {
-      if (this.storm.phaseTimer <= 0) {
-        this.storm.shrinking = true;
-        this.storm.phaseTimer = spec.shrinkSec;
-      }
-    } else {
-      const startR = this.storm.phase === 1 ? 72 : ZONE_PHASES[this.storm.phase - 2].targetRadius;
-      const t = 1 - Math.max(0, this.storm.phaseTimer) / spec.shrinkSec;
-      this.storm.currentRadius = startR + (spec.targetRadius - startR) * t;
-      if (this.storm.phaseTimer <= 0) {
-        this.storm.currentRadius = spec.targetRadius;
-        this.storm.shrinking = false;
-        if (this.storm.phase < ZONE_PHASES.length) {
-          this.storm.phase += 1;
-          const next = ZONE_PHASES[this.storm.phase - 1];
-          this.storm.targetRadius = next.targetRadius;
-          this.storm.phaseTimer = next.holdSec;
-        } else {
-          this.storm.phaseTimer = 999;
+      if (!this.storm.shrinking) {
+        if (this.storm.phaseTimer <= 0) {
+          this.storm.shrinking = true;
+          this.storm.phaseTimer = spec.shrinkSec;
+        }
+      } else {
+        const startR = this.storm.phase === 1 ? 72 : ZONE_PHASES[this.storm.phase - 2].targetRadius;
+        const t = 1 - Math.max(0, this.storm.phaseTimer) / spec.shrinkSec;
+        this.storm.currentRadius = startR + (spec.targetRadius - startR) * t;
+        if (this.storm.phaseTimer <= 0) {
+          this.storm.currentRadius = spec.targetRadius;
+          this.storm.shrinking = false;
+          if (this.storm.phase < ZONE_PHASES.length) {
+            this.storm.phase += 1;
+            const next = ZONE_PHASES[this.storm.phase - 1];
+            this.storm.targetRadius = next.targetRadius;
+            this.storm.phaseTimer = next.holdSec;
+          } else {
+            this.storm.phaseTimer = 999;
+          }
         }
       }
     }
@@ -534,7 +804,11 @@ export class CoopRoom {
       if (!p.alive || p.downed) continue;
       const dist = Math.hypot(p.x - this.storm.centerX, p.z - this.storm.centerZ);
       if (dist > this.storm.currentRadius) {
-        this.applyDamageToSquadMember(p, this.storm.dps * dt, true);
+        this.applyDamageToSquadMember(p, this.storm.dps * dt, true, {
+          name: 'Arctic Blizzard',
+          kind: 'hazard',
+          cause: 'storm',
+        });
       }
     }
   }
@@ -546,6 +820,15 @@ export class CoopRoom {
       if (p.downedTimer <= 0) {
         p.alive = false;
         p.hp = 0;
+        this.emitKillfeed({
+          killerName: 'Bleedout',
+          killerKind: 'hazard',
+          victimName: p.name,
+          victimKind: p.isBot ? 'bot' : 'player',
+          victimId: p.id,
+          cause: 'bleedout',
+          isDowned: false,
+        });
       }
     }
   }
@@ -703,7 +986,7 @@ export class CoopRoom {
         e.vx *= Math.pow(0.8, dt * 60);
         e.vz *= Math.pow(0.8, dt * 60);
         if (e.stateTimer <= 0) {
-          this.executeEnemyAttack(e, target, params.enemyDamageMul);
+          this.executeEnemyAttack(e, target, params.enemyDamageMul * this.adminConfig.enemyDamageScale);
           activeTokens = Math.max(0, activeTokens - 1);
           e.aiState = 'recover';
           e.windupRatio = 0;
@@ -723,7 +1006,7 @@ export class CoopRoom {
               : e.archetype === 'marksman'
                 ? 3.8
                 : 3.6;
-        const spd = baseSpd * params.enemySpeedMul;
+        const spd = baseSpd * params.enemySpeedMul * this.adminConfig.enemySpeedScale;
         let dvx = 0;
         let dvz = 0;
 
@@ -842,7 +1125,11 @@ export class CoopRoom {
     });
 
     if (los && dist < 44 && Math.random() < accuracyChance) {
-      this.applyDamageToSquadMember(target, Math.round(dmgBase * dmgMul), false);
+      this.applyDamageToSquadMember(target, Math.round(dmgBase * dmgMul), false, {
+        name: this.formatEnemyLabel(e.archetype),
+        kind: 'enemy',
+        cause: e.archetype === 'breacher' ? 'shotgun' : e.archetype === 'marksman' ? 'marksman' : 'enemy',
+      });
     }
 
     if (e.archetype === 'boss') {
@@ -874,7 +1161,11 @@ export class CoopRoom {
           if (!p.alive || p.downed) continue;
           const d = Math.hypot(p.x - m.x, p.z - m.z);
           if (d <= m.radius) {
-            this.applyDamageToSquadMember(p, 26, false);
+            this.applyDamageToSquadMember(p, 26, false, {
+              name: 'Varg Mortar',
+              kind: 'hazard',
+              cause: 'mortar',
+            });
           }
         }
       }
@@ -913,8 +1204,12 @@ export class CoopRoom {
     if (onPad) {
       this.extraction.progress = Math.min(1, this.extraction.progress + dt / 3.2);
       if (this.extraction.progress >= 1) {
+        const extractionBonus = getExtractionCoinBonus(this.difficulty);
         for (const p of this.players.values()) {
-          if (!p.isBot && p.alive) p.score += 750;
+          if (!p.isBot && p.alive) {
+            p.score += 750;
+            p.coinsEarned += extractionBonus;
+          }
         }
         this.phase = 'gameover';
         this.outcome = { victory: true, reason: 'Squad Extracted from Öjebyn Warzone' };
@@ -927,12 +1222,21 @@ export class CoopRoom {
   public applyHazardDamage(playerId: string, amount: number): void {
     const p = this.players.get(playerId);
     if (p) {
-      this.applyDamageToSquadMember(p, amount, true);
+      this.applyDamageToSquadMember(p, amount, true, {
+        name: 'Sector Hazard',
+        kind: 'hazard',
+        cause: 'bleedout',
+      });
     }
   }
 
-  private applyDamageToSquadMember(p: ServerPlayer, amount: number, bypassArmor: boolean): void {
-    if (!p.alive || p.downed) return;
+  private applyDamageToSquadMember(
+    p: ServerPlayer,
+    amount: number,
+    bypassArmor: boolean,
+    source?: { name: string; kind: 'enemy' | 'hazard'; cause: KillfeedCause }
+  ): void {
+    if (!p.alive || p.downed || p.godMode) return;
     if (bypassArmor) {
       p.hp = Math.max(0, p.hp - amount);
     } else {
@@ -956,6 +1260,16 @@ export class CoopRoom {
       } else {
         p.alive = false;
       }
+
+      this.emitKillfeed({
+        killerName: source?.name || 'Hostile',
+        killerKind: source?.kind || 'enemy',
+        victimName: p.name,
+        victimKind: p.isBot ? 'bot' : 'player',
+        victimId: p.id,
+        cause: source?.cause || 'enemy',
+        isDowned: hasStandingTeammate,
+      });
     }
   }
 
@@ -1051,6 +1365,8 @@ export class CoopRoom {
       difficulty: this.difficulty,
       includeWingman: this.includeWingman,
       hostId: this.hostId,
+      adminIds: Array.from(this.adminIds),
+      adminConfig: { ...this.adminConfig },
       elapsedSec: Math.round(this.elapsedSec),
       targetKills: params.targetKills,
       totalKills: this.totalKills,
@@ -1076,6 +1392,9 @@ export class CoopRoom {
         kills: p.kills,
         score: p.score,
         alive: p.alive,
+        godMode: p.godMode,
+        isAdmin: this.adminIds.has(p.id),
+        coinsEarned: p.coinsEarned,
       })),
       enemies: this.enemies.map((e) => ({
         id: e.id,

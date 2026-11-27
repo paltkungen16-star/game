@@ -169,6 +169,24 @@ async function startServer() {
         if (room.handleReviveAttempt(conn.playerId)) {
           broadcastToRoom(room.roomCode, { type: 'room:state', snapshot: room.getSnapshot() });
         }
+      } else if (type === 'admin:command' && data.command && typeof data.command === 'object') {
+        const res = room.handleAdminCommand(conn.playerId, data.command as import('./src/game/types').AdminCommand);
+        if (res.ok) {
+          if (res.kickTargetId) {
+            for (const [targetWs, targetConn] of clients.entries()) {
+              if (targetConn.playerId === res.kickTargetId && targetConn.roomCode === room.roomCode) {
+                targetWs.send(JSON.stringify({ type: 'room:kicked', reason: 'Removed by Room Admin' }));
+                targetConn.roomCode = '';
+                targetWs.close();
+                break;
+              }
+            }
+          }
+          if (res.events.length > 0) {
+            broadcastToRoom(room.roomCode, { type: 'room:events', events: res.events });
+          }
+          broadcastToRoom(room.roomCode, { type: 'room:state', snapshot: room.getSnapshot() });
+        }
       }
     });
 

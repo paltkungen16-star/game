@@ -1,18 +1,25 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { SoundEngine } from './audio';
 import { CoopClient } from './coopClient';
 import {
   OperatorRig,
   ProceduralTextureSet,
   ViewmodelRig,
+  buildAuroraSkyDome,
   buildChurch3D,
   buildCottage3D,
   buildCrate3D,
   buildFirstPersonViewmodel3D,
   buildObstacleProp3D,
   buildOperatorRig3D,
+  buildSnowbanksInstanced,
   buildSpruceInstancedGroups,
+  buildStreetLamps3D,
   createProceduralTextures,
 } from './models3d';
 import {
@@ -45,6 +52,13 @@ import {
   isPointOnIce3D,
   resolveCircleObstacles3D,
 } from './world3dData';
+import {
+  PlayerWalletState,
+  createDefaultWallet,
+  loadWalletState,
+  saveWalletState,
+  syncWalletFromMatchProgress,
+} from './wallet';
 
 const BEST_SCORE_KEY = 'ojebn_warzone_best_score_v2';
 const EYE_HEIGHT = 1.66;
@@ -103,10 +117,12 @@ export class OjebnFpsEngine {
   private readonly layout: World3DLayout = createOjebyn3DLayout();
 
   private renderer!: THREE.WebGLRenderer;
+  private composer: EffectComposer | null = null;
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
   private tex!: ProceduralTextureSet;
   private viewmodel!: ViewmodelRig;
+  private auroraUniforms!: { uTime: { value: number } };
   private isSoftwareGl = false;
 
   private minimapCanvas: HTMLCanvasElement | null = null;
@@ -114,23 +130,27 @@ export class OjebnFpsEngine {
 
   private phase: GamePhaseState = 'title';
   private localPaused = false;
+  private adminPanelOpen = false;
   private difficulty: DifficultyMode = 'standard';
   private bestScore = 0;
+  private wallet: PlayerWalletState = createDefaultWallet();
+  private syncedMatchCoins = 0;
+  private syncedMatchKills = 0;
   private myPlayerId = '';
   private roomSnapshot: RoomSnapshot | null = null;
 
-  // First-person player kinematic state (authoritative position synced to server at 20Hz)
+  // First-person player kinematic state
   private px = 0;
   private py = 0;
   private pz = 5.5;
   private vx = 0;
   private vy = 0;
   private vz = 0;
-  private yaw = 0; // 0 looks toward -Z (Öjebyn Kyrka)
+  private yaw = 0;
   private pitch = 0;
   private grounded = true;
 
-  // Dash & weapons
+  // Dash, ADS & weapons
   private dashTimer = 0;
   private dashCooldown = 0;
   private dashDirX = 0;
@@ -139,9 +159,12 @@ export class OjebnFpsEngine {
   private activeWeapon: WeaponId = 'rifle';
   private fireCooldown = 0;
   private muzzleFlashTimer = 0;
+  private pumpAnimTimer = 0;
   private recoilKick = 0;
   private walkBobPhase = 0;
   private shakeTrauma = 0;
+  private adsBlend = 0;
+  private aimingDownSights = false;
   private hpTrail = 100;
   private lastKnownHp = 100;
   private damageTakenTotal = 0;
@@ -173,6 +196,7 @@ export class OjebnFpsEngine {
   private rafId: number | null = null;
   private timeoutId: number | null = null;
   private lastFrameMs = 0;
+  private elapsedClock = 0;
   private poseSyncAccum = 0;
   private hudPushAccum = 0;
   private titleOrbitAngle = 0.25;
@@ -180,7 +204,6 @@ export class OjebnFpsEngine {
   private currentCallout: string | null = null;
   private gameOverTriggered = false;
 
-  // Bound event handlers for clean removal
   private onResizeBound = () => this.handleResize();
   private onKeyDownBound = (e: KeyboardEvent) => this.handleKeyDown(e);
   private onKeyUpBound = (e: KeyboardEvent) => this.handleKeyUp(e);
@@ -205,6 +228,7 @@ export class OjebnFpsEngine {
     } catch {
       this.bestScore = 0;
     }
+    this.wallet = loadWalletState();
 
     this.initThree();
     this.buildWorld();
@@ -218,15 +242,18 @@ export class OjebnFpsEngine {
     const probeGl = probeCanvas.getContext('webgl2') || probeCanvas.getContext('webgl');
     this.isSoftwareGl = probeGl ? detectSoftwareWebGL(probeGl) : true;
 
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = this.container.clientHeight || window.innerHeight;
+
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
       powerPreference: 'high-performance',
     });
     this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.setSize(this.container.clientWidth || window.innerWidth, this.container.clientHeight || window.innerHeight);
+    this.renderer.setSize(w, h);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.toneMappingExposure = 1.08;
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     if (!this.isSoftwareGl) {
       this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -240,24 +267,27 @@ export class OjebnFpsEngine {
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x9fb8cc);
-    this.scene.fog = new THREE.FogExp2(0x9fb8cc, 0.011);
+    this.scene.fog = new THREE.FogExp2(0x9fb8cc, 0.0088);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     pmrem.dispose();
 
-    const w = this.container.clientWidth || window.innerWidth;
-    const h = this.container.clientHeight || window.innerHeight;
-    this.camera = new THREE.PerspectiveCamera(74, w / Math.max(1, h), 0.1, 240);
+    this.camera = new THREE.PerspectiveCamera(74, w / Math.max(1, h), 0.1, 260);
     this.camera.rotation.order = 'YXZ';
     this.scene.add(this.camera);
 
-    // Three-point Nordic winter daylight lighting
-    const hemi = new THREE.HemisphereLight(0xcbe1f6, 0x4b5c6e, 0.85);
+    // Sub-arctic Aurora Sky Dome
+    const aurora = buildAuroraSkyDome();
+    this.auroraUniforms = aurora.uniforms;
+    this.scene.add(aurora.mesh);
+
+    // Warm/cool Nordic twilight lighting contrast
+    const hemi = new THREE.HemisphereLight(0xb8d7f5, 0x3b4d63, 0.78);
     this.scene.add(hemi);
 
-    const sun = new THREE.DirectionalLight(0xfff1d6, 1.85);
-    sun.position.set(45, 62, 32);
+    const sun = new THREE.DirectionalLight(0xffe6bd, 1.85);
+    sun.position.set(48, 56, 36);
     if (!this.isSoftwareGl) {
       sun.castShadow = true;
       sun.shadow.mapSize.set(2048, 2048);
@@ -266,24 +296,37 @@ export class OjebnFpsEngine {
       sun.shadow.camera.top = 75;
       sun.shadow.camera.bottom = -75;
       sun.shadow.camera.near = 10;
-      sun.shadow.camera.far = 160;
+      sun.shadow.camera.far = 165;
       sun.shadow.bias = -0.0005;
     }
     this.scene.add(sun);
+
+    // Cool northern rim light accentuating snow silhouettes & rooftops
+    const rim = new THREE.DirectionalLight(0x7dd3fc, 0.45);
+    rim.position.set(-40, 28, -50);
+    this.scene.add(rim);
 
     const maxAniso = this.isSoftwareGl ? 1 : Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
     this.tex = createProceduralTextures(maxAniso);
 
     // First-person weapon viewmodel
-    this.viewmodel = buildFirstPersonViewmodel3D();
+    this.viewmodel = buildFirstPersonViewmodel3D(this.tex.gunBump);
     this.viewmodel.root.visible = false;
     this.camera.add(this.viewmodel.root);
+
+    // GPU-only subtle UnrealBloom post-processing for lanterns, Aurora, & tracers
+    if (!this.isSoftwareGl) {
+      this.composer = new EffectComposer(this.renderer);
+      this.composer.addPass(new RenderPass(this.scene, this.camera));
+      this.composer.addPass(new UnrealBloomPass(new THREE.Vector2(w, h), 0.28, 0.45, 0.88));
+      this.composer.addPass(new OutputPass());
+    }
   }
 
   private buildWorld(): void {
-    // 1. Height-sampled snow terrain (280m x 280m)
+    // 1. Height-sampled snow terrain (270m x 270m)
     const size = WORLD_OUTER_HALF * 2;
-    const terrainGeo = new THREE.PlaneGeometry(size, size, 72, 72);
+    const terrainGeo = new THREE.PlaneGeometry(size, size, 76, 76);
     terrainGeo.rotateX(-Math.PI * 0.5);
     const pos = terrainGeo.attributes.position;
     for (let i = 0; i < pos.count; i++) {
@@ -297,20 +340,24 @@ export class OjebnFpsEngine {
       color: 0xffffff,
       map: this.tex.snowAlbedo,
       bumpMap: this.tex.snowBump,
-      bumpScale: 0.08,
-      roughness: 0.9,
+      bumpScale: 0.085,
+      roughness: 0.88,
       metalness: 0.0,
     });
     const terrain = new THREE.Mesh(terrainGeo, terrainMat);
     terrain.receiveShadow = true;
     this.scene.add(terrain);
 
-    // 2. Piteälven Frozen River Ice Plane (offset below ground=0 at river z in [23.5, 38.5])
-    const iceMat = new THREE.MeshStandardMaterial({
+    // 2. Piteälven Frozen River Ice Plane
+    const iceMat = new THREE.MeshPhysicalMaterial({
       color: 0xffffff,
       map: this.tex.iceAlbedo,
-      roughness: 0.16,
-      metalness: 0.12,
+      bumpMap: this.tex.iceBump,
+      bumpScale: 0.05,
+      roughness: 0.14,
+      metalness: 0.1,
+      clearcoat: 0.65,
+      clearcoatRoughness: 0.18,
     });
     const iceMesh = new THREE.Mesh(new THREE.PlaneGeometry(230, 15.2), iceMat);
     iceMesh.rotation.x = -Math.PI * 0.5;
@@ -318,35 +365,45 @@ export class OjebnFpsEngine {
     iceMesh.receiveShadow = true;
     this.scene.add(iceMesh);
 
-    // 3. Plowed roads & town plazas (raised >= 0.03m to avoid z-fighting)
+    // 3. Cobbled roads, plazas, and Gamla Bron bridge with stone piers
     const roadMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: this.tex.roadAlbedo,
-      roughness: 0.85,
-      metalness: 0.05,
+      bumpMap: this.tex.roadBump,
+      bumpScale: 0.07,
+      roughness: 0.82,
+      metalness: 0.06,
     });
     const plazaMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: this.tex.stoneAlbedo,
-      roughness: 0.82,
-      metalness: 0.05,
+      bumpMap: this.tex.stoneBump,
+      bumpScale: 0.06,
+      roughness: 0.8,
+      metalness: 0.06,
     });
 
     for (const r of this.layout.regions) {
       if (r.kind === 'ice') continue;
       if (r.kind === 'bridge') {
-        // Arched wooden/stone Gamla Bron bridge deck spanning the river
-        const bridgeGeo = new THREE.BoxGeometry(r.w, 0.36, r.d);
-        const bridgeMat = new THREE.MeshStandardMaterial({
-          color: 0x6b4c35,
+        const bridge = new THREE.Mesh(new THREE.BoxGeometry(r.w, 0.38, r.d), new THREE.MeshStandardMaterial({
+          color: 0x5c402c,
+          bumpMap: this.tex.timberBump,
+          bumpScale: 0.05,
           roughness: 0.78,
-          metalness: 0.05,
-        });
-        const bridge = new THREE.Mesh(bridgeGeo, bridgeMat);
+        }));
         bridge.position.set(r.x, 0.24, r.z);
         bridge.castShadow = true;
         bridge.receiveShadow = true;
         this.scene.add(bridge);
+
+        // Stone bridge piers anchored in Piteälven ice
+        const pierGeo = new THREE.BoxGeometry(r.w + 0.5, 1.35, 1.4);
+        for (const pz of [25.5, 31, 36.5]) {
+          const pier = new THREE.Mesh(pierGeo, plazaMat);
+          pier.position.set(r.x, -0.35, pz);
+          this.scene.add(pier);
+        }
       } else if (r.kind === 'road') {
         const road = new THREE.Mesh(new THREE.BoxGeometry(r.w, 0.04, r.d), roadMat);
         road.position.set(r.x, 0.025, r.z);
@@ -360,11 +417,11 @@ export class OjebnFpsEngine {
       }
     }
 
-    // 4. Composite 3D Landmarks: Öjebyn Kyrka + Tower, Cottages, Props, Spruces
+    // 4. Composite 3D Landmarks: Öjebyn Kyrka + Tower, Cottages, Props, Spruces, Street Lamps, Snowbanks
     const nave = this.layout.obstacles.find((o) => o.kind === 'church');
     const tower = this.layout.obstacles.find((o) => o.kind === 'tower');
     if (nave && tower) {
-      this.scene.add(buildChurch3D(nave, tower, this.tex));
+      this.scene.add(buildChurch3D(nave, tower, this.tex, !this.isSoftwareGl));
     }
 
     const spruces = [];
@@ -379,13 +436,15 @@ export class OjebnFpsEngine {
       }
     }
     this.scene.add(buildSpruceInstancedGroups(spruces));
+    this.scene.add(buildStreetLamps3D(!this.isSoftwareGl));
+    this.scene.add(buildSnowbanksInstanced(this.tex));
 
     // 5. Arctic Storm Boundary Wall
-    const stormGeo = new THREE.CylinderGeometry(1, 1, 28, 48, 1, true);
+    const stormGeo = new THREE.CylinderGeometry(1, 1, 30, 56, 1, true);
     const stormMat = new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
       transparent: true,
-      opacity: 0.24,
+      opacity: 0.22,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
@@ -397,35 +456,37 @@ export class OjebnFpsEngine {
     // 6. Extraction Beacon Pad
     this.evacGroup = new THREE.Group();
     const ring = new THREE.Mesh(
-      new THREE.RingGeometry(4.8, 5.8, 36),
-      new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide, transparent: true, opacity: 0.78 })
+      new THREE.RingGeometry(4.8, 5.8, 40),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide, transparent: true, opacity: 0.82 })
     );
     ring.rotation.x = -Math.PI * 0.5;
     ring.position.y = 0.09;
     this.evacBeam = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.6, 1.8, 28, 16, 1, true),
-      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.28, side: THREE.DoubleSide, depthWrite: false })
+      new THREE.CylinderGeometry(0.65, 2.1, 32, 18, 1, true),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.3, side: THREE.DoubleSide, depthWrite: false })
     );
-    this.evacBeam.position.y = 14;
+    this.evacBeam.position.y = 16;
     this.evacGroup.add(ring, this.evacBeam);
     this.evacGroup.visible = false;
     this.scene.add(this.evacGroup);
 
-    // 7. Ambient Snowfall Particle Cloud (zero-GC buffer update)
-    const count = this.isSoftwareGl ? 220 : 520;
+    // 7. Ambient Snowfall Particle Cloud
+    const count = this.isSoftwareGl ? 240 : 620;
     this.snowPositions = new Float32Array(count * 3);
     for (let i = 0; i < count; i++) {
-      this.snowPositions[i * 3] = (Math.random() - 0.5) * 80;
-      this.snowPositions[i * 3 + 1] = Math.random() * 22;
-      this.snowPositions[i * 3 + 2] = (Math.random() - 0.5) * 80;
+      this.snowPositions[i * 3] = (Math.random() - 0.5) * 84;
+      this.snowPositions[i * 3 + 1] = Math.random() * 24;
+      this.snowPositions[i * 3 + 2] = (Math.random() - 0.5) * 84;
     }
     const snowGeo = new THREE.BufferGeometry();
     snowGeo.setAttribute('position', new THREE.BufferAttribute(this.snowPositions, 3));
     const snowMat = new THREE.PointsMaterial({
       color: 0xf8fafc,
-      size: 0.19,
+      map: this.tex.snowFlakeTex,
+      size: 0.2,
       transparent: true,
-      opacity: 0.78,
+      opacity: 0.82,
+      alphaTest: 0.04,
       depthWrite: false,
     });
     this.snowPoints = new THREE.Points(snowGeo, snowMat);
@@ -460,6 +521,15 @@ export class OjebnFpsEngine {
     this.difficulty = mode;
   }
 
+  public setAdminPanelOpen(open: boolean): void {
+    this.adminPanelOpen = open;
+    if (open) {
+      this.clearInputState();
+      this.aimingDownSights = false;
+      this.exitPointerLockSafe();
+    }
+  }
+
   public isMuted(): boolean {
     return this.audio.isMuted();
   }
@@ -479,6 +549,8 @@ export class OjebnFpsEngine {
     this.localPaused = true;
     this.muzzleFlashTimer = 0;
     this.viewmodel.muzzleFlash.visible = false;
+    this.viewmodel.muzzleLight.intensity = 0;
+    this.aimingDownSights = false;
     this.clearInputState();
     this.exitPointerLockSafe();
     this.setPhase('paused');
@@ -488,11 +560,14 @@ export class OjebnFpsEngine {
     if (this.phase !== 'paused') return;
     this.localPaused = false;
     this.setPhase('playing');
-    this.requestPointerLockSafe();
+    if (!this.adminPanelOpen) {
+      this.requestPointerLockSafe();
+    }
   }
 
   public returnToTitle(): void {
     this.localPaused = false;
+    this.aimingDownSights = false;
     this.clearInputState();
     this.exitPointerLockSafe();
     this.viewmodel.root.visible = false;
@@ -518,7 +593,7 @@ export class OjebnFpsEngine {
         }
       }
     } catch {
-      // Ignore pointer lock rejections inside iframes or automated tests
+      // ignore
     }
   }
 
@@ -541,9 +616,27 @@ export class OjebnFpsEngine {
     const prevPhase = this.roomSnapshot?.phase;
     this.roomSnapshot = snapshot;
 
-    // Start of a new server run
     if (snapshot.phase === 'playing' && (prevPhase !== 'playing' || (snapshot.elapsedSec === 0 && this.gameOverTriggered))) {
       this.resetLocalCombatState(snapshot);
+    }
+
+    const me = snapshot.players.find((p) => p.id === this.myPlayerId);
+    if (me && (snapshot.phase === 'playing' || snapshot.phase === 'gameover')) {
+      const extractedNow = Boolean(snapshot.phase === 'gameover' && snapshot.outcome?.victory && !this.gameOverTriggered);
+      const syncRes = syncWalletFromMatchProgress(
+        this.wallet,
+        this.syncedMatchCoins,
+        me.coinsEarned ?? 0,
+        this.syncedMatchKills,
+        me.kills,
+        extractedNow
+      );
+      this.syncedMatchCoins = syncRes.syncedMatchCoins;
+      this.syncedMatchKills = syncRes.syncedMatchKills;
+      if (syncRes.changed) {
+        this.wallet = syncRes.wallet;
+        saveWalletState(this.wallet);
+      }
     }
 
     if (snapshot.phase === 'playing' && !this.localPaused && this.phase !== 'playing') {
@@ -559,6 +652,8 @@ export class OjebnFpsEngine {
   private resetLocalCombatState(snapshot: RoomSnapshot): void {
     this.localPaused = false;
     this.gameOverTriggered = false;
+    this.syncedMatchCoins = 0;
+    this.syncedMatchKills = 0;
     this.weapons = createInitialWeapons();
     this.activeWeapon = 'rifle';
     this.selectViewmodel('rifle');
@@ -567,6 +662,8 @@ export class OjebnFpsEngine {
     this.dashCooldown = 0;
     this.recoilKick = 0;
     this.shakeTrauma = 0;
+    this.aimingDownSights = false;
+    this.adsBlend = 0;
     this.damageTakenTotal = 0;
 
     const me = snapshot.players.find((p) => p.id === this.myPlayerId);
@@ -588,6 +685,7 @@ export class OjebnFpsEngine {
 
   private handleServerGameOver(snapshot: RoomSnapshot): void {
     this.gameOverTriggered = true;
+    this.aimingDownSights = false;
     this.clearInputState();
     this.exitPointerLockSafe();
     this.viewmodel.root.visible = false;
@@ -619,6 +717,8 @@ export class OjebnFpsEngine {
       zonePhase: snapshot.storm.phase,
       damageTaken: Math.round(this.damageTakenTotal),
       bossDefeated: snapshot.bossDefeated,
+      coinsEarned: me?.coinsEarned ?? 0,
+      ojeCoins: this.wallet.ojeCoins,
     });
   }
 
@@ -647,22 +747,29 @@ export class OjebnFpsEngine {
           this.callbacks.onHitmarker?.(Boolean(ev.killed));
         }
         if (ev.toX !== undefined) {
-          this.spawnSparks(ev.toX, ev.toY ?? 1.2, ev.toZ ?? 0, ev.killed ? '#F59E0B' : '#EF4444', ev.killed ? 9 : 4);
+          this.spawnSparks(ev.toX, ev.toY ?? 1.2, ev.toZ ?? 0, ev.killed ? '#F59E0B' : '#EF4444', ev.killed ? 10 : 5);
         }
       } else if (ev.type === 'explosion' && ev.toX !== undefined) {
         this.audio.playExplosion();
-        this.spawnSparks(ev.toX, (ev.toY ?? 0) + 0.4, ev.toZ ?? 0, '#F59E0B', 18);
+        this.spawnSparks(ev.toX, (ev.toY ?? 0) + 0.4, ev.toZ ?? 0, '#F59E0B', 20);
         const dist = Math.hypot(this.px - ev.toX, this.pz - (ev.toZ ?? 0));
         if (dist < 18) {
           this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.55 * (1 - dist / 18));
         }
       } else if (ev.type === 'pickup') {
         this.audio.playPickup();
-        if (ev.actorId === this.myPlayerId || ev.text?.includes('CRATE')) {
+        if (ev.actorId === this.myPlayerId || ev.text?.includes('CRATE') || ev.text?.includes('CORE')) {
           this.weapons.shotgun.reserveAmmo += 12;
           this.weapons.marksman.reserveAmmo += 10;
         }
         if (ev.text) this.showCallout(ev.text, 2.8);
+      } else if (ev.type === 'teleport') {
+        if (ev.actorId === this.myPlayerId && ev.toX !== undefined && ev.toZ !== undefined) {
+          this.px = ev.toX;
+          this.py = ev.toY ?? 0;
+          this.pz = ev.toZ;
+        }
+        if (ev.text) this.showCallout(ev.text, 2.6);
       } else if (ev.type === 'revive' || ev.type === 'callout') {
         if (ev.type === 'revive') this.audio.playPickup();
         if (ev.text) this.showCallout(ev.text, 3.2);
@@ -677,7 +784,6 @@ export class OjebnFpsEngine {
   }
 
   private syncWorldEntities(snapshot: RoomSnapshot): void {
-    // 1. Track HP delta for damage flash / trail / audio
     const me = snapshot.players.find((p) => p.id === this.myPlayerId);
     if (me) {
       if (me.hp < this.lastKnownHp - 1) {
@@ -689,7 +795,6 @@ export class OjebnFpsEngine {
       this.lastKnownHp = me.hp;
     }
 
-    // 2. Squadmate rigs (skip self)
     const activeSquadIds = new Set<string>();
     for (const p of snapshot.players) {
       if (p.id === this.myPlayerId) continue;
@@ -711,7 +816,6 @@ export class OjebnFpsEngine {
       }
     }
 
-    // 3. Enemy rigs
     const activeEnemyIds = new Set<number>();
     for (const e of snapshot.enemies) {
       activeEnemyIds.add(e.id);
@@ -740,7 +844,6 @@ export class OjebnFpsEngine {
       }
     }
 
-    // 4. Crates
     const activeCrateIds = new Set<number>();
     for (const c of snapshot.crates) {
       activeCrateIds.add(c.id);
@@ -760,7 +863,6 @@ export class OjebnFpsEngine {
       }
     }
 
-    // 5. Pickups
     const activePickupIds = new Set<number>();
     for (const pk of snapshot.pickups) {
       activePickupIds.add(pk.id);
@@ -769,7 +871,7 @@ export class OjebnFpsEngine {
         const hex = pk.kind === 'ration' ? 0x22c55e : pk.kind === 'plate' ? 0x38bdf8 : 0xf59e0b;
         mesh = new THREE.Mesh(
           new THREE.OctahedronGeometry(0.32, 0),
-          new THREE.MeshStandardMaterial({ color: hex, emissive: hex, emissiveIntensity: 0.6, roughness: 0.25 })
+          new THREE.MeshStandardMaterial({ color: hex, emissive: hex, emissiveIntensity: 0.75, roughness: 0.2 })
         );
         mesh.position.set(pk.x, pk.y + 0.55, pk.z);
         this.scene.add(mesh);
@@ -783,7 +885,6 @@ export class OjebnFpsEngine {
       }
     }
 
-    // 6. Mortars
     const activeMortarIds = new Set<number>();
     for (const m of snapshot.mortars) {
       activeMortarIds.add(m.id);
@@ -817,7 +918,6 @@ export class OjebnFpsEngine {
       }
     }
 
-    // 7. Storm & Extraction Pad
     this.stormWall.position.set(snapshot.storm.centerX, 12, snapshot.storm.centerZ);
     this.stormWall.scale.set(snapshot.storm.currentRadius, 1, snapshot.storm.currentRadius);
 
@@ -834,6 +934,7 @@ export class OjebnFpsEngine {
     this.camera.aspect = w / Math.max(1, h);
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    this.composer?.setSize(w, h);
   }
 
   private clearInputState(): void {
@@ -852,6 +953,7 @@ export class OjebnFpsEngine {
     }
 
     if (e.code === 'Escape' || e.code === 'KeyP') {
+      if (this.adminPanelOpen) return;
       if (this.phase === 'playing') {
         e.preventDefault();
         this.pauseGame();
@@ -862,7 +964,7 @@ export class OjebnFpsEngine {
       return;
     }
 
-    if (this.phase !== 'playing') return;
+    if (this.phase !== 'playing' || this.adminPanelOpen) return;
 
     this.heldKeys.add(e.code);
 
@@ -880,7 +982,8 @@ export class OjebnFpsEngine {
     } else if (e.code === 'Space') {
       e.preventDefault();
       if (this.grounded && !this.isLocalDowned()) {
-        this.vy = 7.4;
+        const lowGrav = Boolean(this.roomSnapshot?.adminConfig?.lowGravity);
+        this.vy = lowGrav ? 10.6 : 7.4;
         this.grounded = false;
       }
     } else if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
@@ -893,7 +996,7 @@ export class OjebnFpsEngine {
   }
 
   private handleMouseDown(e: MouseEvent): void {
-    if (this.phase !== 'playing') return;
+    if (this.phase !== 'playing' || this.adminPanelOpen) return;
     if (e.button === 0) {
       this.mouseDown = true;
       this.lastMouseX = e.clientX;
@@ -904,20 +1007,22 @@ export class OjebnFpsEngine {
       }
       this.tryFireWeapon();
     } else if (e.button === 2) {
-      this.dragLooking = true;
-      this.lastMouseX = e.clientX;
-      this.lastMouseY = e.clientY;
+      this.aimingDownSights = true;
     }
   }
 
   private handleMouseUp(e: MouseEvent): void {
-    if (e.button === 0) this.mouseDown = false;
-    this.dragLooking = false;
+    if (e.button === 0) {
+      this.mouseDown = false;
+      this.dragLooking = false;
+    } else if (e.button === 2) {
+      this.aimingDownSights = false;
+    }
   }
 
   private handleMouseMove(e: MouseEvent): void {
-    if (this.phase !== 'playing') return;
-    const sens = 0.0023;
+    if (this.phase !== 'playing' || this.adminPanelOpen) return;
+    const sens = this.aimingDownSights ? 0.0014 : 0.0023;
     if (this.pointerLocked) {
       if (Math.abs(e.movementX) > 250 || Math.abs(e.movementY) > 250) return;
       const mx = Math.max(-80, Math.min(80, e.movementX));
@@ -993,7 +1098,8 @@ export class OjebnFpsEngine {
     const weapon = this.weapons[this.activeWeapon];
     if (weapon.reloadTimer > 0) return;
 
-    if (!consumeAmmoOnFire(weapon)) {
+    const infAmmo = Boolean(this.roomSnapshot?.adminConfig?.infiniteAmmo);
+    if (!infAmmo && !consumeAmmoOnFire(weapon)) {
       if (startWeaponReload(weapon)) {
         this.audio.playReload(false);
       }
@@ -1002,21 +1108,24 @@ export class OjebnFpsEngine {
 
     const spec = weapon.spec;
     this.fireCooldown = spec.fireInterval;
-    this.muzzleFlashTimer = 0.055;
+    this.muzzleFlashTimer = 0.06;
+    if (spec.id === 'shotgun') {
+      this.pumpAnimTimer = 0.28;
+    }
     this.recoilKick = Math.min(0.14, this.recoilKick + (spec.id === 'shotgun' ? 0.1 : spec.id === 'marksman' ? 0.08 : 0.035));
     this.shakeTrauma = Math.min(1, this.shakeTrauma + spec.shakeTrauma * 0.45);
     this.audio.playShot(spec.id, true);
 
-    // Compute camera world ray + spread pellets
     const origin = { x: this.px, y: this.py + EYE_HEIGHT, z: this.pz };
     const forward = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ'));
     const right = new THREE.Vector3(1, 0, 0).applyEuler(new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ'));
     const up = new THREE.Vector3(0, 1, 0).applyEuler(new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ'));
 
+    const adsSpreadMul = this.aimingDownSights ? 0.42 : 1;
     const rays: { dx: number; dy: number; dz: number }[] = [];
     for (let i = 0; i < spec.pellets; i++) {
-      const sx = (Math.random() - 0.5) * 2 * spec.spreadRad;
-      const sy = (Math.random() - 0.5) * 2 * spec.spreadRad;
+      const sx = (Math.random() - 0.5) * 2 * spec.spreadRad * adsSpreadMul;
+      const sy = (Math.random() - 0.5) * 2 * spec.spreadRad * adsSpreadMul;
       const dir = forward
         .clone()
         .addScaledVector(right, sx)
@@ -1024,11 +1133,10 @@ export class OjebnFpsEngine {
         .normalize();
       rays.push({ dx: dir.x, dy: dir.y, dz: dir.z });
 
-      // Local immediate tracer feedback
       this.spawnTracer(
-        origin.x + right.x * 0.22 - up.x * 0.14 + forward.x * 0.55,
-        origin.y + right.y * 0.22 - up.y * 0.14 + forward.y * 0.55,
-        origin.z + right.z * 0.22 - up.z * 0.14 + forward.z * 0.55,
+        origin.x + right.x * (0.22 * (1 - this.adsBlend * 0.7)) - up.x * 0.14 + forward.x * 0.55,
+        origin.y + right.y * (0.22 * (1 - this.adsBlend * 0.7)) - up.y * 0.14 + forward.y * 0.55,
+        origin.z + right.z * (0.22 * (1 - this.adsBlend * 0.7)) - up.z * 0.14 + forward.z * 0.55,
         origin.x + dir.x * Math.min(48, spec.range),
         origin.y + dir.y * Math.min(48, spec.range),
         origin.z + dir.z * Math.min(48, spec.range),
@@ -1038,7 +1146,7 @@ export class OjebnFpsEngine {
 
     this.coop.sendFire(origin, rays, spec.id, spec.damage, spec.range, spec.tracerColor);
 
-    if (weapon.ammoInMag === 0) {
+    if (!infAmmo && weapon.ammoInMag === 0) {
       if (startWeaponReload(weapon)) {
         this.audio.playReload(false);
       }
@@ -1059,19 +1167,20 @@ export class OjebnFpsEngine {
     const len = start.distanceTo(end);
     if (len < 0.2) return;
 
-    const geo = new THREE.CylinderGeometry(0.022, 0.022, len, 5);
+    const geo = new THREE.CylinderGeometry(0.024, 0.024, len, 5);
     geo.rotateX(Math.PI * 0.5);
-    const mat = new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 0.9 });
+    const mat = new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 0.92 });
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.copy(start).lerp(end, 0.5);
     mesh.lookAt(end);
     this.scene.add(mesh);
-    this.tracers.push({ mesh, life: 0.085, maxLife: 0.085 });
+    this.tracers.push({ mesh, life: 0.09, maxLife: 0.09 });
   }
 
   private spawnSparks(x: number, y: number, z: number, colorHex: string, count: number): void {
-    if (this.sparks.length > 60) return;
-    const geo = new THREE.BoxGeometry(0.11, 0.11, 0.11);
+    if (this.sparks.length > 72) return;
+    if (this.camera.position.distanceToSquared(new THREE.Vector3(x, y, z)) < 2.25) return;
+    const geo = new THREE.BoxGeometry(0.065, 0.065, 0.065);
     for (let i = 0; i < count; i++) {
       const mat = new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 1 });
       const mesh = new THREE.Mesh(geo, mat);
@@ -1079,11 +1188,11 @@ export class OjebnFpsEngine {
       this.scene.add(mesh);
       this.sparks.push({
         mesh,
-        vx: (Math.random() - 0.5) * 7,
-        vy: 1.5 + Math.random() * 4.5,
-        vz: (Math.random() - 0.5) * 7,
-        life: 0.34,
-        maxLife: 0.34,
+        vx: (Math.random() - 0.5) * 7.5,
+        vy: 1.5 + Math.random() * 4.8,
+        vz: (Math.random() - 0.5) * 7.5,
+        life: 0.35,
+        maxLife: 0.35,
       });
     }
   }
@@ -1122,9 +1231,14 @@ export class OjebnFpsEngine {
     const now = performance.now();
     const dt = Math.min(0.05, Math.max(0.001, (now - this.lastFrameMs) / 1000));
     this.lastFrameMs = now;
+    this.elapsedClock += dt;
 
     this.updateScene(dt);
-    this.renderer.render(this.scene, this.camera);
+    if (this.composer) {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
 
     if (this.phase === 'playing') {
       this.drawMinimap();
@@ -1134,18 +1248,20 @@ export class OjebnFpsEngine {
   }
 
   private updateScene(dt: number): void {
-    // 1. Snowfall animation around active camera
+    // 1. Aurora Borealis time uniform & Snowfall animation
+    this.auroraUniforms.uTime.value = this.elapsedClock;
+
     const arr = this.snowPositions;
     const cx = this.camera.position.x;
     const cz = this.camera.position.z;
     for (let i = 0; i < arr.length; i += 3) {
       arr[i + 1] -= dt * 3.1;
       arr[i] += dt * 0.7;
-      if (arr[i + 1] < 0) arr[i + 1] = 22;
-      if (arr[i] - cx > 40) arr[i] -= 80;
-      else if (arr[i] - cx < -40) arr[i] += 80;
-      if (arr[i + 2] - cz > 40) arr[i + 2] -= 80;
-      else if (arr[i + 2] - cz < -40) arr[i + 2] += 80;
+      if (arr[i + 1] < 0) arr[i + 1] = 24;
+      if (arr[i] - cx > 42) arr[i] -= 84;
+      else if (arr[i] - cx < -42) arr[i] += 84;
+      if (arr[i + 2] - cz > 42) arr[i + 2] -= 84;
+      else if (arr[i + 2] - cz < -42) arr[i + 2] += 84;
     }
     this.snowPoints.geometry.attributes.position.needsUpdate = true;
 
@@ -1158,12 +1274,12 @@ export class OjebnFpsEngine {
       }
     }
 
-    // 3. Title screen camera orbit showcasing Öjebyn Torg & Öjebyn Kyrka
+    // 3. Title screen camera orbit showcasing Öjebyn Torg, Aurora & Öjebyn Kyrka
     if (this.phase === 'title') {
       this.titleOrbitAngle += dt * 0.14;
       const r = 24;
       this.camera.position.set(Math.sin(this.titleOrbitAngle) * r, 7.2, Math.cos(this.titleOrbitAngle) * r - 6);
-      this.camera.lookAt(0, 3.0, -16);
+      this.camera.lookAt(0, 3.2, -16);
       return;
     }
 
@@ -1172,12 +1288,15 @@ export class OjebnFpsEngine {
       this.updateFirstPersonPlayer(dt);
     }
 
-    // 5. Interpolate remote squadmates & enemies + animate legs & billboards
+    // 5. Interpolate remote squadmates & enemies
     this.updateNetworkRigs(dt);
 
-    // 6. Pickups spin
+    // 6. Pickups spin & Evac beam pulse
     for (const pk of this.pickupMeshes.values()) {
-      pk.rotation.y += dt * 2.4;
+      pk.rotation.y += dt * 2.5;
+    }
+    if (this.evacGroup.visible) {
+      this.evacBeam.rotation.y += dt * 1.4;
     }
 
     // 7. Tracers & Sparks cleanup
@@ -1217,19 +1336,19 @@ export class OjebnFpsEngine {
   }
 
   private updateFirstPersonPlayer(dt: number): void {
-    // Arrow keys fallback turning for non-pointer-lock & automated testing
     const turnSpeed = 2.1;
-    if (this.heldKeys.has('ArrowLeft')) this.yaw += turnSpeed * dt;
-    if (this.heldKeys.has('ArrowRight')) this.yaw -= turnSpeed * dt;
-    if (this.heldKeys.has('ArrowUp')) this.pitch = Math.min(1.25, this.pitch + turnSpeed * 0.7 * dt);
-    if (this.heldKeys.has('ArrowDown')) this.pitch = Math.max(-1.25, this.pitch - turnSpeed * 0.7 * dt);
+    if (!this.adminPanelOpen) {
+      if (this.heldKeys.has('ArrowLeft')) this.yaw += turnSpeed * dt;
+      if (this.heldKeys.has('ArrowRight')) this.yaw -= turnSpeed * dt;
+      if (this.heldKeys.has('ArrowUp')) this.pitch = Math.min(1.25, this.pitch + turnSpeed * 0.7 * dt);
+      if (this.heldKeys.has('ArrowDown')) this.pitch = Math.max(-1.25, this.pitch - turnSpeed * 0.7 * dt);
+    }
 
     const downed = this.isLocalDowned();
 
-    // Movement input
     let wishX = 0;
     let wishZ = 0;
-    if (!downed) {
+    if (!downed && !this.adminPanelOpen) {
       const fwdX = -Math.sin(this.yaw);
       const fwdZ = -Math.cos(this.yaw);
       const rightX = Math.cos(this.yaw);
@@ -1253,12 +1372,10 @@ export class OjebnFpsEngine {
       this.vz = this.dashDirZ * 18.5;
     } else {
       const onIce = isPointOnIce3D(this.px, this.pz) && this.grounded;
-      const moveSpeed = onIce ? 9.0 : 7.4;
+      const moveSpeed = (onIce ? 9.0 : 7.4) * (this.aimingDownSights ? 0.68 : 1);
       const accel = onIce ? 4.2 : 13.5;
-      const targetVx = wishX * moveSpeed;
-      const targetVz = wishZ * moveSpeed;
-      this.vx += (targetVx - this.vx) * Math.min(1, accel * dt);
-      this.vz += (targetVz - this.vz) * Math.min(1, accel * dt);
+      this.vx += (wishX * moveSpeed - this.vx) * Math.min(1, accel * dt);
+      this.vz += (wishZ * moveSpeed - this.vz) * Math.min(1, accel * dt);
     }
 
     const res = resolveCircleObstacles3D(
@@ -1271,9 +1388,9 @@ export class OjebnFpsEngine {
     this.px = res.x;
     this.pz = res.z;
 
-    // Gravity & ground clamping
+    const lowGrav = Boolean(this.roomSnapshot?.adminConfig?.lowGravity);
     const floorY = groundHeightAt(this.px, this.pz);
-    this.vy -= 19.5 * dt;
+    this.vy -= (lowGrav ? 7.6 : 19.5) * dt;
     this.py += this.vy * dt;
     if (this.py <= floorY) {
       this.py = floorY;
@@ -1286,14 +1403,27 @@ export class OjebnFpsEngine {
     // Weapons reload & automatic fire
     this.fireCooldown = Math.max(0, this.fireCooldown - dt);
     const activeWep = this.weapons[this.activeWeapon];
-    if (tickWeaponReload(activeWep, dt)) {
+    if (this.roomSnapshot?.adminConfig?.infiniteAmmo) {
+      activeWep.ammoInMag = activeWep.spec.magSize;
+      activeWep.reloadTimer = 0;
+    } else if (tickWeaponReload(activeWep, dt)) {
       this.audio.playReload(true);
     }
-    if (this.mouseDown && activeWep.spec.automatic) {
+    if (this.mouseDown && activeWep.spec.automatic && !this.adminPanelOpen) {
       this.tryFireWeapon();
     }
 
-    // Viewmodel recoil, walk bob & flash
+    // ADS interpolation & FOV zoom
+    const adsTarget = this.aimingDownSights && !downed ? 1 : 0;
+    this.adsBlend += (adsTarget - this.adsBlend) * Math.min(1, dt * 14);
+    const zoomFov = this.activeWeapon === 'marksman' ? 42 : 54;
+    const targetFov = 74 + (zoomFov - 74) * this.adsBlend;
+    if (Math.abs(this.camera.fov - targetFov) > 0.05) {
+      this.camera.fov = targetFov;
+      this.camera.updateProjectionMatrix();
+    }
+
+    // Viewmodel recoil, walk bob, shotgun pump & muzzle light
     const speed = Math.hypot(this.vx, this.vz);
     if (this.grounded && speed > 0.4) {
       this.walkBobPhase += dt * speed * 1.45;
@@ -1304,29 +1434,43 @@ export class OjebnFpsEngine {
       this.muzzleFlashTimer -= dt;
       this.viewmodel.muzzleFlash.visible = true;
       this.viewmodel.muzzleFlash.rotation.z += dt * 35;
+      this.viewmodel.muzzleLight.intensity = 5.5;
     } else {
       this.viewmodel.muzzleFlash.visible = false;
+      this.viewmodel.muzzleLight.intensity = Math.max(0, this.viewmodel.muzzleLight.intensity - dt * 45);
     }
 
-    const bobY = this.grounded ? Math.sin(this.walkBobPhase) * Math.min(1, speed / 7) * 0.035 : 0;
-    const bobX = this.grounded ? Math.cos(this.walkBobPhase * 0.5) * Math.min(1, speed / 7) * 0.025 : 0;
+    if (this.pumpAnimTimer > 0) {
+      this.pumpAnimTimer = Math.max(0, this.pumpAnimTimer - dt);
+      const t = Math.sin((this.pumpAnimTimer / 0.28) * Math.PI);
+      this.viewmodel.shotgunPump.position.z = -0.28 + t * 0.095;
+    } else {
+      this.viewmodel.shotgunPump.position.z = -0.28;
+    }
+
+    const bobScale = 1 - this.adsBlend * 0.72;
+    const bobY = this.grounded ? Math.sin(this.walkBobPhase) * Math.min(1, speed / 7) * 0.032 * bobScale : 0;
+    const bobX = this.grounded ? Math.cos(this.walkBobPhase * 0.5) * Math.min(1, speed / 7) * 0.022 * bobScale : 0;
     const shakeAmt = this.shakeTrauma * this.shakeTrauma * 0.035;
     const sx = (Math.random() - 0.5) * shakeAmt;
     const sy = (Math.random() - 0.5) * shakeAmt;
 
     const eyeOffset = downed ? 0.65 : EYE_HEIGHT;
     this.camera.position.set(this.px + sx, this.py + eyeOffset + bobY + sy, this.pz);
-    this.camera.rotation.set(this.pitch + this.recoilKick * 0.45, this.yaw, 0, 'YXZ');
+    this.camera.rotation.set(this.pitch + this.recoilKick * 0.42, this.yaw, 0, 'YXZ');
 
     const reloadDip = activeWep.reloadTimer > 0 ? -0.14 : 0;
+    const hipX = 0.27;
+    const hipY = -0.24;
+    const adsX = 0.0;
+    const adsY = this.activeWeapon === 'marksman' ? -0.138 : -0.145;
     this.viewmodel.root.position.set(
-      0.28 + bobX * 0.6,
-      -0.25 + bobY * 0.5 + reloadDip,
-      -0.48 + this.recoilKick * 0.65
+      hipX + (adsX - hipX) * this.adsBlend + bobX * 0.6,
+      hipY + (adsY - hipY) * this.adsBlend + bobY * 0.5 + reloadDip,
+      -0.46 + this.recoilKick * 0.65
     );
-    this.viewmodel.root.rotation.x = this.recoilKick * 0.8 + (activeWep.reloadTimer > 0 ? -0.35 : 0);
+    this.viewmodel.root.rotation.x = this.recoilKick * 0.75 + (activeWep.reloadTimer > 0 ? -0.35 : 0);
 
-    // HP trail smoothing
     const me = this.roomSnapshot?.players.find((p) => p.id === this.myPlayerId);
     if (me) {
       if (this.hpTrail > me.hp) {
@@ -1336,7 +1480,6 @@ export class OjebnFpsEngine {
       }
     }
 
-    // 20Hz pose sync to server
     this.poseSyncAccum += dt;
     if (this.poseSyncAccum >= 0.05) {
       this.poseSyncAccum = 0;
@@ -1380,12 +1523,10 @@ export class OjebnFpsEngine {
         rig.bodyGroup.rotation.x += (0 - rig.bodyGroup.rotation.x) * Math.min(1, dt * 10);
       }
 
-      // Walk swing
       const swing = moveSpeed > 0.35 ? Math.sin(nowSec * 10) * 0.45 : 0;
       rig.leftLeg.rotation.x = swing;
       rig.rightLeg.rotation.x = -swing;
 
-      // Overhead HP bar faces camera
       const hpRatio = Math.max(0, Math.min(1, d.hp / Math.max(1, d.maxHp)));
       rig.hpFillMesh.scale.x = Math.max(0.001, hpRatio);
       rig.hpBarGroup.quaternion.copy(this.camera.quaternion);
@@ -1413,11 +1554,9 @@ export class OjebnFpsEngine {
     ctx.fillStyle = '#0f172a';
     ctx.fillRect(0, 0, w, h);
 
-    // Piteälven ice band
     ctx.fillStyle = '#1e3a5f';
     ctx.fillRect(0, toMiniY(23.5), w, toMiniY(38.5) - toMiniY(23.5));
 
-    // Buildings
     ctx.fillStyle = '#475569';
     for (const o of this.layout.obstacles) {
       if (o.kind === 'spruce' || o.kind === 'sandbag') continue;
@@ -1430,7 +1569,6 @@ export class OjebnFpsEngine {
 
     const snap = this.roomSnapshot;
     if (snap) {
-      // Storm ring
       ctx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
@@ -1445,14 +1583,12 @@ export class OjebnFpsEngine {
       );
       ctx.stroke();
 
-      // Crates
       ctx.fillStyle = '#f59e0b';
       for (const c of snap.crates) {
         if (c.opened) continue;
         ctx.fillRect(toMiniX(c.x) - 2, toMiniY(c.z) - 2, 4, 4);
       }
 
-      // Extraction pad
       if (snap.extraction.active) {
         ctx.strokeStyle = '#38bdf8';
         ctx.beginPath();
@@ -1460,7 +1596,6 @@ export class OjebnFpsEngine {
         ctx.stroke();
       }
 
-      // Enemies
       for (const e of snap.enemies) {
         if (e.aiState === 'ko') continue;
         ctx.fillStyle = e.archetype === 'boss' ? '#f59e0b' : '#ef4444';
@@ -1469,7 +1604,6 @@ export class OjebnFpsEngine {
         ctx.fill();
       }
 
-      // Teammates
       for (const p of snap.players) {
         if (p.id === this.myPlayerId || !p.alive) continue;
         ctx.fillStyle = p.downed ? '#fb923c' : '#38bdf8';
@@ -1479,7 +1613,6 @@ export class OjebnFpsEngine {
       }
     }
 
-    // Local Player + FOV cone
     const px = toMiniX(this.px);
     const pz = toMiniY(this.pz);
     const fwdX = -Math.sin(this.yaw);
@@ -1502,7 +1635,6 @@ export class OjebnFpsEngine {
     const me = snap.players.find((p) => p.id === this.myPlayerId);
     if (!me || !me.alive || me.downed) return null;
 
-    // Priority 1: Downed teammate nearby
     for (const p of snap.players) {
       if (p.id === this.myPlayerId || !p.alive || !p.downed) continue;
       if (Math.hypot(p.x - this.px, p.z - this.pz) <= 3.6) {
@@ -1510,7 +1642,6 @@ export class OjebnFpsEngine {
       }
     }
 
-    // Priority 2: Unopened supply crate
     for (const c of snap.crates) {
       if (!c.opened && Math.hypot(c.x - this.px, c.z - this.pz) <= 4.2) {
         return '[E] Open Supply Crate';
@@ -1574,8 +1705,16 @@ export class OjebnFpsEngine {
       interactPrompt: this.computeInteractPrompt(snap),
       elapsedSec: snap ? snap.elapsedSec : 0,
       pointerLocked: this.pointerLocked,
+      aimingDownSights: this.aimingDownSights,
       roomCode: snap ? snap.roomCode : '----',
       connectedCount: snap ? snap.players.filter((p) => !p.isBot).length : 1,
+      isAdmin: Boolean(snap?.adminIds?.includes(this.myPlayerId)),
+      godMode: Boolean(me?.godMode),
+      infiniteAmmo: Boolean(snap?.adminConfig?.infiniteAmmo),
+      lowGravity: Boolean(snap?.adminConfig?.lowGravity),
+      stormFrozen: Boolean(snap?.adminConfig?.stormFrozen),
+      ojeCoins: this.wallet.ojeCoins,
+      runCoinsEarned: me?.coinsEarned ?? 0,
       squad: snap
         ? snap.players.map((p) => ({
             id: p.id,
@@ -1587,6 +1726,8 @@ export class OjebnFpsEngine {
             armor: p.armor,
             downed: p.downed,
             kills: p.kills,
+            godMode: Boolean(p.godMode),
+            isAdmin: Boolean(p.isAdmin),
           }))
         : [],
     });
@@ -1613,6 +1754,7 @@ export class OjebnFpsEngine {
       canvas.removeEventListener('contextmenu', this.onContextMenuBound);
     }
 
+    this.composer?.dispose();
     this.scene?.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh) {
         const m = obj as THREE.Mesh;

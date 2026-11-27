@@ -94,6 +94,9 @@ export interface SquadPlayerNetState {
   kills: number;
   score: number;
   alive: boolean;
+  godMode?: boolean;
+  isAdmin?: boolean;
+  coinsEarned?: number;
 }
 
 export interface CrateNetState {
@@ -140,12 +143,39 @@ export interface ExtractionNetState {
   progress: number;
 }
 
+export interface AdminConfigState {
+  stormFrozen: boolean;
+  lowGravity: boolean;
+  infiniteAmmo: boolean;
+  enemySpeedScale: number;
+  enemyDamageScale: number;
+}
+
+export type AdminCommand =
+  | { action: 'toggle_god_mode'; targetPlayerId?: string }
+  | { action: 'toggle_infinite_ammo' }
+  | { action: 'toggle_low_gravity' }
+  | { action: 'toggle_storm_freeze' }
+  | { action: 'adjust_storm'; deltaRadius: number }
+  | { action: 'set_enemy_tuning'; speedScale?: number; damageScale?: number }
+  | { action: 'heal_revive_all' }
+  | { action: 'max_upgrade_squad' }
+  | { action: 'spawn_enemy'; archetype: EnemyArchetype }
+  | { action: 'spawn_crate' }
+  | { action: 'clear_enemies' }
+  | { action: 'trigger_evac' }
+  | { action: 'teleport_to_me'; targetPlayerId: string }
+  | { action: 'toggle_admin'; targetPlayerId: string }
+  | { action: 'kick_player'; targetPlayerId: string };
+
 export interface RoomSnapshot {
   roomCode: string;
   phase: GamePhaseState;
   difficulty: DifficultyMode;
   includeWingman: boolean;
   hostId: string;
+  adminIds: string[];
+  adminConfig: AdminConfigState;
   elapsedSec: number;
   targetKills: number;
   totalKills: number;
@@ -164,8 +194,22 @@ export interface RoomSnapshot {
   };
 }
 
+export type KillfeedCause = WeaponId | 'storm' | 'mortar' | 'bleedout' | 'enemy' | 'admin';
+
+export interface KillfeedEventPayload {
+  id: string;
+  killerName: string;
+  killerKind: 'player' | 'bot' | 'enemy' | 'hazard';
+  killerId?: string;
+  victimName: string;
+  victimKind: 'player' | 'bot' | 'enemy' | 'boss';
+  victimId?: string;
+  cause: KillfeedCause;
+  isDowned?: boolean;
+}
+
 export interface RoomEventMessage {
-  type: 'shot' | 'explosion' | 'pickup' | 'hit' | 'revive' | 'callout';
+  type: 'shot' | 'explosion' | 'pickup' | 'hit' | 'revive' | 'callout' | 'teleport' | 'killfeed';
   actorId?: string;
   fromX?: number;
   fromY?: number;
@@ -178,6 +222,7 @@ export interface RoomEventMessage {
   text?: string;
   enemyId?: number;
   killed?: boolean;
+  killfeed?: KillfeedEventPayload;
 }
 
 export interface HudSnapshot {
@@ -220,8 +265,16 @@ export interface HudSnapshot {
   interactPrompt: string | null;
   elapsedSec: number;
   pointerLocked: boolean;
+  aimingDownSights: boolean;
   roomCode: string;
   connectedCount: number;
+  isAdmin: boolean;
+  godMode: boolean;
+  infiniteAmmo: boolean;
+  lowGravity: boolean;
+  stormFrozen: boolean;
+  ojeCoins: number;
+  runCoinsEarned: number;
   squad: {
     id: string;
     name: string;
@@ -232,6 +285,8 @@ export interface HudSnapshot {
     armor: number;
     downed: boolean;
     kills: number;
+    godMode: boolean;
+    isAdmin: boolean;
   }[];
 }
 
@@ -247,4 +302,6 @@ export interface RunSummary {
   zonePhase: number;
   damageTaken: number;
   bossDefeated: boolean;
+  coinsEarned: number;
+  ojeCoins: number;
 }

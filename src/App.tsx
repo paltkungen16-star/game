@@ -1,16 +1,29 @@
 import { useEffect, useRef, useState } from 'react';
+import { AdminPanel } from './components/AdminPanel';
 import { HudOverlay } from './components/HudOverlay';
 import { StatusModal } from './components/StatusModal';
 import { TitleOverlay } from './components/TitleOverlay';
 import { CoopClient } from './game/coopClient';
 import { OjebnFpsEngine } from './game/fpsEngine';
+import { KillfeedItem, appendKillfeedItems, pruneExpiredKillfeed } from './game/killfeed';
 import {
+  AdminCommand,
+  AdminConfigState,
   DifficultyMode,
   GamePhaseState,
   HudSnapshot,
+  KillfeedEventPayload,
   RunSummary,
   SquadPlayerNetState,
 } from './game/types';
+
+const DEFAULT_ADMIN_CONFIG: AdminConfigState = {
+  stormFrozen: false,
+  lowGravity: false,
+  infiniteAmmo: false,
+  enemySpeedScale: 1,
+  enemyDamageScale: 1,
+};
 
 const INITIAL_HUD: HudSnapshot = {
   hp: 100,
@@ -46,8 +59,16 @@ const INITIAL_HUD: HudSnapshot = {
   interactPrompt: null,
   elapsedSec: 0,
   pointerLocked: false,
+  aimingDownSights: false,
   roomCode: '----',
   connectedCount: 1,
+  isAdmin: false,
+  godMode: false,
+  infiniteAmmo: false,
+  lowGravity: false,
+  stormFrozen: false,
+  ojeCoins: 0,
+  runCoinsEarned: 0,
   squad: [],
 };
 
@@ -62,6 +83,11 @@ export default function App() {
   const [difficulty, setDifficulty] = useState<DifficultyMode>('standard');
   const [includeWingman, setIncludeWingman] = useState(true);
   const [connected, setConnected] = useState(false);
+  const [myPlayerId, setMyPlayerId] = useState('');
+  const [hostId, setHostId] = useState('');
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [adminConfig, setAdminConfig] = useState<AdminConfigState>(DEFAULT_ADMIN_CONFIG);
+  const [adminOpen, setAdminOpen] = useState(false);
   const [roomCode, setRoomCode] = useState('');
   const [roomPlayers, setRoomPlayers] = useState<SquadPlayerNetState[]>([]);
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
@@ -69,6 +95,7 @@ export default function App() {
   const [muted, setMuted] = useState(false);
   const [hitmarker, setHitmarker] = useState<'none' | 'hit' | 'kill'>('none');
   const [callout, setCallout] = useState<string | null>(null);
+  const [killfeed, setKillfeed] = useState<KillfeedItem[]>([]);
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -80,14 +107,29 @@ export default function App() {
     const urlRoom = params.get('room') || undefined;
     const autoStart = params.get('autostart') === '1';
     let didAutoStart = false;
+    let activePlayerId = '';
+
+    const applySnapshotMeta = (playerId: string, snapshot: Parameters<OjebnFpsEngine['applyRoomSnapshot']>[0]) => {
+      setRoomCode(snapshot.roomCode);
+      setRoomPlayers(snapshot.players);
+      setDifficulty(snapshot.difficulty);
+      setIncludeWingman(snapshot.includeWingman);
+      setHostId(snapshot.hostId || '');
+      const adminFlag = Boolean(snapshot.adminIds?.includes(playerId));
+      setIsAdmin(adminFlag);
+      if (!adminFlag) {
+        setAdminOpen(false);
+      }
+      setAdminConfig(snapshot.adminConfig || DEFAULT_ADMIN_CONFIG);
+    };
 
     const coop = new CoopClient({
       onConnectionChange: (isConn) => setConnected(isConn),
       onWelcome: (playerId, code, snapshot) => {
+        activePlayerId = playerId;
+        setMyPlayerId(playerId);
         setRoomCode(code);
-        setRoomPlayers(snapshot.players);
-        setDifficulty(snapshot.difficulty);
-        setIncludeWingman(snapshot.includeWingman);
+        applySnapshotMeta(playerId, snapshot);
         engineRef.current?.setMyPlayerId(playerId);
         engineRef.current?.applyRoomSnapshot(snapshot);
         if (autoStart && !didAutoStart && snapshot.phase === 'title') {
@@ -96,14 +138,26 @@ export default function App() {
         }
       },
       onState: (snapshot) => {
-        setRoomCode(snapshot.roomCode);
-        setRoomPlayers(snapshot.players);
-        setDifficulty(snapshot.difficulty);
-        setIncludeWingman(snapshot.includeWingman);
+        const pid = activePlayerId || coop.playerId;
+        applySnapshotMeta(pid, snapshot);
         engineRef.current?.applyRoomSnapshot(snapshot);
       },
       onEvents: (events) => {
         engineRef.current?.applyRoomEvents(events);
+        const feedEvents = events
+          .filter((ev): ev is typeof ev & { killfeed: KillfeedEventPayload } => ev.type === 'killfeed' && Boolean(ev.killfeed))
+          .map((ev) => ev.killfeed);
+        if (feedEvents.length > 0) {
+          const now = Date.now();
+          setKillfeed((prev) => appendKillfeedItems(prev, feedEvents, now));
+        }
+      },
+      onKicked: (reason) => {
+        setAdminOpen(false);
+        setKillfeed([]);
+        setCallout(reason);
+        engineRef.current?.returnToTitle();
+        coop.joinRoom('');
       },
     });
     coopRef.current = coop;
@@ -135,10 +189,41 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    engineRef.current?.setAdminPanelOpen(adminOpen);
+  }, [adminOpen]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if (e.code === 'F9' && isAdmin) {
+        e.preventDefault();
+        setAdminOpen((prev) => !prev);
+      } else if (e.code === 'Escape' && adminOpen) {
+        e.preventDefault();
+        setAdminOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isAdmin, adminOpen]);
+
+  useEffect(() => {
     if (engineRef.current) {
       engineRef.current.setMinimapCanvas(phase === 'playing' ? minimapRef.current : null);
     }
+    if (phase === 'title') {
+      setKillfeed([]);
+    }
   }, [phase]);
+
+  useEffect(() => {
+    if (killfeed.length === 0) return;
+    const timer = window.setInterval(() => {
+      setKillfeed((prev) => pruneExpiredKillfeed(prev, Date.now()));
+    }, 500);
+    return () => clearInterval(timer);
+  }, [killfeed.length]);
 
   const handleSelectDifficulty = (mode: DifficultyMode) => {
     setDifficulty(mode);
@@ -157,6 +242,8 @@ export default function App() {
 
   const handleStart = () => {
     setSummary(null);
+    setAdminOpen(false);
+    setKillfeed([]);
     coopRef.current?.startRun(difficulty, includeWingman);
   };
 
@@ -170,6 +257,8 @@ export default function App() {
 
   const handleReturnTitle = () => {
     setSummary(null);
+    setAdminOpen(false);
+    setKillfeed([]);
     engineRef.current?.returnToTitle();
   };
 
@@ -177,25 +266,32 @@ export default function App() {
     engineRef.current?.toggleMute();
   };
 
+  const handleAdminCommand = (cmd: AdminCommand) => {
+    coopRef.current?.sendAdminCommand(cmd);
+  };
+
   return (
     <main className="relative w-screen h-screen overflow-hidden bg-[#0d1520]">
       {/* Empty WebGL mount point owned purely by OjebnFpsEngine */}
       <div
         ref={mountRef}
-        className={`absolute inset-0 ${phase === 'playing' ? 'cursor-crosshair' : 'cursor-default'}`}
+        className={`absolute inset-0 ${phase === 'playing' && !adminOpen ? 'cursor-crosshair' : 'cursor-default'}`}
       />
 
       {phase === 'title' && (
         <TitleOverlay
           difficulty={difficulty}
           bestScore={hud.bestScore}
+          ojeCoins={hud.ojeCoins}
           roomCode={roomCode}
           connected={connected}
           includeWingman={includeWingman}
+          isAdmin={isAdmin}
           players={roomPlayers}
           onSelectDifficulty={handleSelectDifficulty}
           onToggleWingman={handleToggleWingman}
           onJoinRoom={handleJoinRoom}
+          onOpenAdmin={() => setAdminOpen(true)}
           onStart={handleStart}
         />
       )}
@@ -203,14 +299,30 @@ export default function App() {
       {phase === 'playing' && (
         <HudOverlay
           hud={hud}
+          myPlayerId={myPlayerId}
+          killfeed={killfeed}
           muted={muted}
           hitmarker={hitmarker}
           callout={callout}
           minimapRef={minimapRef}
           onToggleMute={handleToggleMute}
           onPause={handlePause}
+          onOpenAdmin={() => setAdminOpen(true)}
         />
       )}
+
+      <AdminPanel
+        isOpen={adminOpen}
+        phase={phase}
+        myPlayerId={myPlayerId}
+        hostId={hostId}
+        isAdmin={isAdmin}
+        hud={hud}
+        adminConfig={adminConfig}
+        players={roomPlayers}
+        onCommand={handleAdminCommand}
+        onClose={() => setAdminOpen(false)}
+      />
 
       <StatusModal
         phase={phase}

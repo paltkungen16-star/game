@@ -52,30 +52,41 @@ export const StatusModal: React.FC<StatusModalProps> = ({
         </div>
 
         {!isPaused && summary && (
-          <div className="grid grid-cols-3 gap-3">
-            <div className="p-3 rounded bg-slate-900/90 border border-slate-800">
-              <div className="text-[11px] uppercase text-slate-400">Score</div>
-              <div className="text-xl font-bold font-mono-num text-amber-400 mt-0.5">
-                {summary.score}
+          <div className="space-y-3">
+            <div className="grid grid-cols-3 gap-3">
+              <div className="p-3 rounded bg-slate-900/90 border border-slate-800">
+                <div className="text-[11px] uppercase text-slate-400">Score</div>
+                <div className="text-xl font-bold font-mono-num text-amber-400 mt-0.5">
+                  {summary.score}
+                </div>
+                <div className="text-[11px] font-mono-num text-slate-400">Best {summary.bestScore}</div>
               </div>
-              <div className="text-[11px] font-mono-num text-slate-400">Best {summary.bestScore}</div>
+              <div className="p-3 rounded bg-slate-900/90 border border-slate-800">
+                <div className="text-[11px] uppercase text-slate-400">Squad Kills</div>
+                <div className="text-xl font-bold font-mono-num text-slate-100 mt-0.5">
+                  {summary.squadKills}/{summary.targetKills}
+                </div>
+                <div className="text-[11px] font-mono-num text-slate-400">
+                  You {summary.kills} · {summary.bossDefeated ? 'Varg Down' : `Z${summary.zonePhase}`}
+                </div>
+              </div>
+              <div className="p-3 rounded bg-slate-900/90 border border-slate-800">
+                <div className="text-[11px] uppercase text-slate-400">Time</div>
+                <div className="text-xl font-bold font-mono-num text-slate-100 mt-0.5">
+                  {mins}:{secs}
+                </div>
+                <div className="text-[11px] font-mono-num text-slate-400">
+                  Dmg {summary.damageTaken}
+                </div>
+              </div>
             </div>
-            <div className="p-3 rounded bg-slate-900/90 border border-slate-800">
-              <div className="text-[11px] uppercase text-slate-400">Squad Kills</div>
-              <div className="text-xl font-bold font-mono-num text-slate-100 mt-0.5">
-                {summary.squadKills}/{summary.targetKills}
-              </div>
-              <div className="text-[11px] font-mono-num text-slate-400">
-                You {summary.kills} · {summary.bossDefeated ? 'Varg Down' : `Z${summary.zonePhase}`}
-              </div>
-            </div>
-            <div className="p-3 rounded bg-slate-900/90 border border-slate-800">
-              <div className="text-[11px] uppercase text-slate-400">Time</div>
-              <div className="text-xl font-bold font-mono-num text-slate-100 mt-0.5">
-                {mins}:{secs}
-              </div>
-              <div className="text-[11px] font-mono-num text-slate-400">
-                Dmg {summary.damageTaken}
+
+            <div className="px-3.5 py-2.5 rounded bg-slate-900/90 border border-amber-500/40 flex items-center justify-between text-xs font-mono-num">
+              <span className="text-slate-300 uppercase">Öje Coins Earned</span>
+              <div className="flex items-center gap-3">
+                <span className="text-emerald-400 font-bold">+{summary.coinsEarned.toLocaleString()}</span>
+                <span className="text-slate-600">·</span>
+                <span className="text-amber-300 font-bold">Wallet {summary.ojeCoins.toLocaleString()}</span>
               </div>
             </div>
           </div>

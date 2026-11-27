@@ -1,24 +1,33 @@
 import React from 'react';
+import { Coins, Shield } from 'lucide-react';
+import { KillfeedItem } from '../game/killfeed';
 import { HudSnapshot } from '../game/types';
+import { Killfeed } from './Killfeed';
 
 interface HudOverlayProps {
   hud: HudSnapshot;
+  myPlayerId: string;
+  killfeed: KillfeedItem[];
   muted: boolean;
   hitmarker: 'none' | 'hit' | 'kill';
   callout: string | null;
   minimapRef: React.RefObject<HTMLCanvasElement | null>;
   onToggleMute: () => void;
   onPause: () => void;
+  onOpenAdmin: () => void;
 }
 
 export const HudOverlay: React.FC<HudOverlayProps> = ({
   hud,
+  myPlayerId,
+  killfeed,
   muted,
   hitmarker,
   callout,
   minimapRef,
   onToggleMute,
   onPause,
+  onOpenAdmin,
 }) => {
   const hpPct = Math.max(0, Math.min(100, (hud.hp / hud.maxHp) * 100));
   const trailPct = Math.max(hpPct, Math.min(100, (hud.hpTrail / hud.maxHp) * 100));
@@ -32,7 +41,11 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
     <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between p-4 md:p-5">
       {/* First-Person Center Reticle + Hitmarker + Reload Bar */}
       <div className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none flex flex-col items-center">
-        <div className="relative w-8 h-8 flex items-center justify-center">
+        <div
+          className={`relative w-8 h-8 flex items-center justify-center transition-transform duration-100 ${
+            hud.aimingDownSights ? 'scale-75 opacity-45' : 'scale-100 opacity-100'
+          }`}
+        >
           <span className="absolute top-0.5 w-0.5 h-2 bg-slate-100/90" />
           <span className="absolute bottom-0.5 w-0.5 h-2 bg-slate-100/90" />
           <span className="absolute left-0.5 h-0.5 w-2 bg-slate-100/90" />
@@ -171,7 +184,50 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
               <span className="text-slate-600" aria-hidden="true">·</span>
               <span>{mins}:{secs}</span>
             </div>
+
+            <div className="mt-1.5 pt-1.5 border-t border-slate-700/70 flex items-center justify-between gap-2 text-[11px] font-mono-num">
+              <div className="flex items-center gap-1.5 text-amber-300 font-semibold">
+                <Coins className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
+                <span>ÖJE COINS</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {hud.runCoinsEarned > 0 && (
+                  <span className="text-emerald-400 text-[10px] font-semibold">
+                    +{hud.runCoinsEarned}
+                  </span>
+                )}
+                <span data-testid="hud-oje-coins" className="text-amber-300 font-bold">
+                  {hud.ojeCoins.toLocaleString()}
+                </span>
+              </div>
+            </div>
           </div>
+
+          {/* Active Admin Cheats / Physics Indicators */}
+          {(hud.godMode || hud.infiniteAmmo || hud.lowGravity || hud.stormFrozen) && (
+            <div className="flex flex-wrap gap-1 text-[10px] font-mono-num font-bold">
+              {hud.godMode && (
+                <span className="px-1.5 py-0.5 rounded border border-emerald-400/80 bg-emerald-950/90 text-emerald-300">
+                  GOD
+                </span>
+              )}
+              {hud.infiniteAmmo && (
+                <span className="px-1.5 py-0.5 rounded border border-sky-400/80 bg-sky-950/90 text-sky-300">
+                  ∞ AMMO
+                </span>
+              )}
+              {hud.lowGravity && (
+                <span className="px-1.5 py-0.5 rounded border border-sky-400/80 bg-sky-950/90 text-sky-300">
+                  LOW-G
+                </span>
+              )}
+              {hud.stormFrozen && (
+                <span className="px-1.5 py-0.5 rounded border border-amber-400/80 bg-amber-950/90 text-amber-300">
+                  STORM FROZEN
+                </span>
+              )}
+            </div>
+          )}
 
           {/* Co-op Squad Roster */}
           {hud.squad.length > 1 && (
@@ -181,9 +237,16 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
             >
               {hud.squad.map((m) => (
                 <div key={m.id} className="flex items-center justify-between gap-2 text-[11px] font-mono-num">
-                  <span className={`truncate max-w-[130px] ${m.isSelf ? 'text-amber-300 font-bold' : 'text-sky-200'}`}>
-                    {m.name}{m.isSelf ? ' (YOU)' : ''}
-                  </span>
+                  <div className="flex items-center gap-1 min-w-0 flex-1">
+                    <span className={`truncate ${m.isSelf ? 'text-amber-300 font-bold' : 'text-sky-200'}`}>
+                      {m.name}{m.isSelf ? ' (YOU)' : ''}
+                    </span>
+                    {m.godMode && (
+                      <span className="px-1 rounded bg-emerald-500/20 text-emerald-300 text-[9px] shrink-0">
+                        GOD
+                      </span>
+                    )}
+                  </div>
                   {m.downed ? (
                     <span className="text-red-400 font-bold">DOWNED</span>
                   ) : (
@@ -269,6 +332,24 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
               {hud.roomCode}
             </div>
 
+            {hud.isAdmin && (
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="hud-admin-btn"
+                aria-label="Admin Console (F9)"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onOpenAdmin();
+                }}
+                className="h-8 sm:h-9 px-2 sm:px-2.5 rounded border border-amber-500/70 flex items-center gap-1 text-amber-300 hover:border-amber-400 hover:text-amber-200 text-xs font-mono-num cursor-pointer"
+                style={{ backgroundColor: 'rgba(13, 21, 32, 0.92)' }}
+              >
+                <Shield className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Admin</span>
+              </button>
+            )}
+
             <button
               type="button"
               tabIndex={-1}
@@ -325,6 +406,8 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
               aria-label="Öjebyn Tactical Minimap"
             />
           </div>
+
+          <Killfeed entries={killfeed} myPlayerId={myPlayerId} />
         </div>
       </div>
 

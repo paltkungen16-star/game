@@ -1,29 +1,36 @@
 import React, { useState } from 'react';
+import { Shield } from 'lucide-react';
 import { DifficultyMode, SquadPlayerNetState } from '../game/types';
 
 interface TitleOverlayProps {
   difficulty: DifficultyMode;
   bestScore: number;
+  ojeCoins: number;
   roomCode: string;
   connected: boolean;
   includeWingman: boolean;
+  isAdmin: boolean;
   players: SquadPlayerNetState[];
   onSelectDifficulty: (mode: DifficultyMode) => void;
   onToggleWingman: (include: boolean) => void;
   onJoinRoom: (code: string) => void;
+  onOpenAdmin: () => void;
   onStart: () => void;
 }
 
 export const TitleOverlay: React.FC<TitleOverlayProps> = ({
   difficulty,
   bestScore,
+  ojeCoins,
   roomCode,
   connected,
   includeWingman,
+  isAdmin,
   players,
   onSelectDifficulty,
   onToggleWingman,
   onJoinRoom,
+  onOpenAdmin,
   onStart,
 }) => {
   const [joinInput, setJoinInput] = useState('');
@@ -56,10 +63,15 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
           'linear-gradient(90deg, rgba(10, 17, 27, 0.92) 0%, rgba(10, 17, 27, 0.78) 46%, rgba(10, 17, 27, 0.28) 78%, rgba(10, 17, 27, 0.1) 100%)',
       }}
     >
-      {/* Top quiet location & best score line */}
-      <div className="flex items-center justify-between text-xs tracking-wider text-slate-300/90 uppercase font-mono-num hud-text-shadow">
+      {/* Top quiet location & best score / wallet line */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs tracking-wider text-slate-300/90 uppercase font-mono-num hud-text-shadow">
         <span>65°19′N 21°23′E · Norrbotten First-Person Co-op</span>
-        {bestScore > 0 && <span>Best Score {bestScore.toLocaleString()}</span>}
+        <div className="flex items-center gap-4">
+          <span data-testid="title-oje-coins" className="text-amber-300">
+            Öje Coins {ojeCoins.toLocaleString()}
+          </span>
+          {bestScore > 0 && <span>Best Score {bestScore.toLocaleString()}</span>}
+        </div>
       </div>
 
       {/* Left-third hero lockup over calm scrim */}
@@ -131,13 +143,27 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
               </span>
             </div>
 
-            <button
-              type="button"
-              onClick={handleCopyInvite}
-              className="px-2.5 py-1 rounded border border-slate-600 hover:border-amber-400 text-[11px] font-mono-num text-slate-200 hover:text-amber-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {copied ? 'Link Copied' : 'Copy Invite'}
-            </button>
+            <div className="flex items-center gap-1.5">
+              {isAdmin && (
+                <button
+                  type="button"
+                  data-testid="open-admin-btn"
+                  onClick={onOpenAdmin}
+                  className="px-2.5 py-1 rounded border border-amber-500/60 bg-amber-500/15 hover:border-amber-400 text-[11px] font-mono-num text-amber-300 flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Shield className="w-3 h-3" />
+                  <span>Admin [F9]</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleCopyInvite}
+                className="px-2.5 py-1 rounded border border-slate-600 hover:border-amber-400 text-[11px] font-mono-num text-slate-200 hover:text-amber-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {copied ? 'Link Copied' : 'Copy Invite'}
+              </button>
+            </div>
           </div>
 
           <div className="flex items-center justify-between gap-2">
@@ -216,7 +242,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
 
       {/* Single flat FPS control hint line in bottom safe margin */}
       <div className="text-xs md:text-sm text-slate-100 font-mono-num tracking-tight hud-text-shadow">
-        WASD Move · Mouse Look &amp; Fire · Space Jump · Shift Dash · 1-3 Weapons · R Reload · E Crate · F Revive · Esc Pause
+        WASD Move · LMB Fire · RMB Aim · Space Jump · Shift Dash · 1-3 Weapons · R Reload · E Crate · F Revive · F9 Admin
       </div>
     </div>
   );

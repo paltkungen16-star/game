@@ -1,10 +1,11 @@
-import { DifficultyMode, RoomEventMessage, RoomSnapshot, WeaponId } from './types';
+import { AdminCommand, DifficultyMode, RoomEventMessage, RoomSnapshot, WeaponId } from './types';
 
 export interface CoopClientCallbacks {
   onWelcome: (playerId: string, roomCode: string, snapshot: RoomSnapshot) => void;
   onState: (snapshot: RoomSnapshot) => void;
   onEvents: (events: RoomEventMessage[]) => void;
   onConnectionChange: (connected: boolean) => void;
+  onKicked?: (reason: string) => void;
 }
 
 export class CoopClient {
@@ -62,6 +63,8 @@ export class CoopClient {
           this.callbacks.onState(msg.snapshot);
         } else if (msg.type === 'room:events' && Array.isArray(msg.events)) {
           this.callbacks.onEvents(msg.events);
+        } else if (msg.type === 'room:kicked') {
+          this.callbacks.onKicked?.(String(msg.reason || 'Removed from room'));
         }
       } catch {
         // ignore malformed packets
@@ -124,6 +127,10 @@ export class CoopClient {
 
   public sendRevive(): void {
     this.send({ type: 'player:revive' });
+  }
+
+  public sendAdminCommand(command: AdminCommand): void {
+    this.send({ type: 'admin:command', command });
   }
 
   private send(payload: unknown): void {
